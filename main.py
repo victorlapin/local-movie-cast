@@ -78,8 +78,9 @@ state = AppState()
 
 def _on_device_status(uuid: str) -> None:
     """Зовётся из CastManager._broadcast на каждом status-апдейте.
-    Сохраняем текущую позицию в positions.json, очищаем при просмотре до конца.
-    Вызывается из фоновых потоков PyChromecast."""
+    Сохраняем текущую позицию, а при завершении сессии на Chromecast
+    (пультом ТВ или естественное окончание) — чистим наше состояние,
+    иначе UI будет думать что мы всё ещё играем."""
     if state.positions is None or state.cast_manager is None:
         return
     sess = state.sessions_by_device.get(uuid)
@@ -89,16 +90,29 @@ def _on_device_status(uuid: str) -> None:
     if cc is None:
         return
     ms = cc.media_controller.status
-    if ms is None or ms.current_time is None:
+    if ms is None:
         return
-    pos = float(ms.current_time)
-    if pos <= 0:
-        return
-    # Просмотрено до конца (за 30 сек до финала) — очищаем сохранённую позицию.
-    if sess.duration and pos > sess.duration - 30:
-        state.positions.remove(sess.rel_path)
-        return
-    state.positions.set(sess.rel_path, pos)
+
+    # 1. Сохраняем позицию, пока идёт воспроизведение
+    if ms.current_time is not None:
+        pos = float(ms.current_time)
+        if pos > 0:
+            # Просмотрено до конца (за 30 сек до финала) — очищаем позицию.
+            if sess.duration and pos > sess.duration - 30:
+                state.positions.remove(sess.rel_path)
+            else:
+                state.positions.set(sess.rel_path, pos)
+
+    # 2. Chromecast сообщает, что сессия завершилась — чистим за собой.
+    if ms.player_state == "IDLE" and ms.idle_reason in (
+        "FINISHED", "CANCELLED", "INTERRUPTED", "ERROR",
+    ):
+        logger.info("Chromecast завершил сессию (%s), чищу состояние: %s",
+                    ms.idle_reason, sess.rel_path)
+        Streamer.terminate_session(sess)
+        state.sessions_by_device.pop(uuid, None)
+        state.sessions_by_token.pop(sess.token, None)
+        power.release(sess.token)
 
 
 async def _init_with_config() -> None:

@@ -194,8 +194,10 @@ class CastManager:
         cc = self.get(uuid)
         try:
             cc.media_controller.stop()
-        except Exception:
-            logger.exception("Ошибка stop на %s", uuid)
+        except Exception as e:
+            # Обычно значит, что медиа-сессия уже была завершена (например,
+            # пультом ТВ). Ниже quit_app всё равно сработает.
+            logger.debug("media_controller.stop не удался на %s: %s", uuid, e)
         try:
             cc.quit_app()
         except Exception:
