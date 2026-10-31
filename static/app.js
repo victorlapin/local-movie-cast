@@ -9,6 +9,7 @@ const state = {
   selectedAudio: 0,
   tracks: [],
   savedPosition: null,       // секунд, если фильм был приостановлен
+  fileDuration: null,        // секунд, длительность выбранного файла
 };
 
 const els = {
@@ -32,6 +33,9 @@ const els = {
   tracksTitle: document.querySelector(".tracks-title"),
   tracks: document.getElementById("tracks"),
   castControls: document.getElementById("cast-controls"),
+  castTime: document.getElementById("cast-time"),
+  castTimeInput: document.getElementById("cast-time-input"),
+  castTimeGo: document.getElementById("cast-time-go"),
   revealBtn: document.getElementById("reveal-btn"),
   sheetBackdrop: document.getElementById("sheet-backdrop"),
   sheetClose: document.getElementById("sheet-close"),
@@ -59,6 +63,22 @@ function fmtTime(s) {
   return h > 0
     ? `${h}:${String(m).padStart(2,"0")}:${String(ss).padStart(2,"0")}`
     : `${m}:${String(ss).padStart(2,"0")}`;
+}
+
+// "1:23:45" | "23:45" | "90" → секунды. null — если не разобрали.
+// Разделителем считается любой из : . , ; и пробел — на телефонной клавиатуре
+// двоеточие набирать неудобно.
+function parseTime(s) {
+  const str = String(s || "").trim().replace(/[.,;\s]+/g, ":");
+  if (!str) return null;
+  const parts = str.split(":");
+  if (parts.length > 3) return null;
+  let sec = 0;
+  for (const p of parts) {
+    if (!/^\d{1,6}$/.test(p)) return null;
+    sec = sec * 60 + parseInt(p, 10);
+  }
+  return sec;
 }
 
 async function api(method, url, body) {
@@ -396,6 +416,9 @@ function clearSelection() {
   state.tracks = [];
   state.selectedAudio = 0;
   state.savedPosition = null;
+  state.fileDuration = null;
+  els.castTimeInput.value = "";
+  els.castTimeInput.classList.remove("invalid");
   els.fileTitle.textContent = "Выбери файл";
   els.fileMeta.textContent = "";
   els.tracks.innerHTML = "";
@@ -728,6 +751,12 @@ async function selectFile(f, tileEl) {
     state.tracks = data.tracks;
     state.selectedAudio = 0;
     state.savedPosition = posData.position;
+    state.fileDuration = data.duration;
+    // Поле ручного ввода предзаполним сохранённой позицией — её удобно
+    // подправить руками, если «Продолжить с…» промахнулся.
+    els.castTimeInput.value =
+      posData.position && posData.position > 5 ? fmtTime(posData.position) : "";
+    els.castTimeInput.classList.remove("invalid");
     const parts = [data.video_codec || "?"];
     if (data.width && data.height) parts.push(`${data.width}×${data.height}`);
     parts.push(fmtTime(data.duration));
@@ -756,6 +785,7 @@ function renderTracks() {
 }
 
 function renderCastControls() {
+  updateCastTimeRow();
   const canCast = state.selectedFile && state.activeDeviceUuid && state.tracks.length > 0;
   els.castControls.innerHTML = "";
 
@@ -816,6 +846,41 @@ function renderCastControls() {
   }
 }
 
+// --- ручное время старта ------------------------------------------------------
+
+// Показ/скрытие поля ручного времени. Живёт отдельно от cast-controls,
+// которые перерисовываются на каждом SSE-апдейте — иначе ввод сбрасывался бы.
+function updateCastTimeRow() {
+  const hasFile = !!(state.selectedFile && state.tracks.length > 0);
+  els.castTime.hidden = !hasFile;
+}
+
+async function doCastFromInput() {
+  if (!state.selectedFile || !state.activeDeviceUuid) return;
+  const secs = parseTime(els.castTimeInput.value);
+  if (secs == null) {
+    els.castTimeInput.classList.add("invalid");
+    showDialog("Не понял время. Формат: чч:мм:сс, мм:сс или секунды.", "error");
+    return;
+  }
+  if (state.fileDuration && secs >= state.fileDuration - 1) {
+    els.castTimeInput.classList.add("invalid");
+    showDialog(`Время больше длительности фильма (${fmtTime(state.fileDuration)}).`, "error");
+    return;
+  }
+  els.castTimeInput.classList.remove("invalid");
+  // Если файл уже транслируется — это перезапуск с новой позиции (прыжок).
+  await doCast(secs);
+}
+
+els.castTimeGo.onclick = doCastFromInput;
+els.castTimeInput.addEventListener("keydown", (ev) => {
+  if (ev.key === "Enter") { ev.preventDefault(); doCastFromInput(); }
+});
+els.castTimeInput.addEventListener("input", () => {
+  els.castTimeInput.classList.remove("invalid");
+});
+
 function syncSavedPositionFromDevices() {
   // Если выбранный файл сейчас играет, держим savedPosition синхронным с
   // SSE-апдейтами — чтобы кнопка «Продолжить с …» (когда фильм будет
@@ -830,6 +895,7 @@ function syncSavedPositionFromDevices() {
 async function doCast(startSeconds) {
   if (!state.selectedFile || !state.activeDeviceUuid) return;
   for (const b of els.castControls.querySelectorAll("button")) b.disabled = true;
+  els.castTimeGo.disabled = true;
   try {
     // «Сначала» подразумевает очистку сохранённой позиции — иначе она перепишется
     // в первые секунды от status-апдейтов до того, как фильм отыграет дальше.
@@ -849,6 +915,7 @@ async function doCast(startSeconds) {
     showDialog(`Не удалось: ${e.message}`, "error");
   } finally {
     renderCastControls();
+    els.castTimeGo.disabled = false;
   }
 }
 

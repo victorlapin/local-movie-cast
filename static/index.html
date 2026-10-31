@@ -107,6 +107,15 @@
       <h3 class="tracks-title" hidden>Аудиодорожки</h3>
       <ul id="tracks" class="tracks"></ul>
       <div id="cast-controls" class="cast-controls"></div>
+      <div id="cast-time" class="cast-time" hidden>
+        <span class="material-symbols-outlined cast-time-icon" title="Начать с этого времени">schedule</span>
+        <input id="cast-time-input" class="cast-time-input" type="text"
+               placeholder="чч:мм:сс" autocomplete="off" spellcheck="false"
+               aria-label="Время, с которого начать воспроизведение">
+        <button id="cast-time-go" class="cast-time-go" title="Транслировать с этого времени">
+          <span class="material-symbols-outlined">play_arrow</span>
+        </button>
+      </div>
     </aside>
   </main>
 

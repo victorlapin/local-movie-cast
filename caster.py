@@ -155,7 +155,6 @@ class CastManager:
         url: str,
         mime_type: str,
         title: str | None = None,
-        start_seconds: float = 0,
     ) -> None:
         cc = self.get(uuid)
         # Убеждаемся, что socket_client готов. Если первый wait упал —
@@ -176,12 +175,10 @@ class CastManager:
                 logger.exception("cc.wait упал повторно на %s — устройство недоступно",
                                  cc.cast_info.friendly_name)
                 raise
-        kwargs: dict[str, Any] = {}
-        if start_seconds and start_seconds > 0:
-            kwargs["current_time"] = float(start_seconds)
-        logger.info("Каст на %s: %s (%s) start=%.1fs",
-                    cc.cast_info.friendly_name, url, mime_type, start_seconds)
-        cc.media_controller.play_media(url, mime_type, title=title, **kwargs)
+        # Стартовую позицию НЕ передаём (currentTime): ресивер игнорирует её
+        # для потока без длительности. Позиция вшита в сам поток сервером (-ss).
+        logger.info("Каст на %s: %s (%s)", cc.cast_info.friendly_name, url, mime_type)
+        cc.media_controller.play_media(url, mime_type, title=title)
         cc.media_controller.block_until_active(timeout=10)
 
     def pause(self, uuid: str) -> None:

@@ -39,6 +39,8 @@
 
 **Перемотка:** pipe не поддерживает HTTP Range, поэтому при seek-запросе от Chromecast мы убиваем текущий ffmpeg и стартуем новый с `-ss <позиция>`. Цена — 1-2 сек чёрного экрана при перемотке.
 
+**Старт с позиции («Продолжить с…», ручное время):** Chromecast игнорирует `currentTime` в LOAD для потока без длительности (fMP4 `empty_moov` + 200 на первый `bytes=0-`), поэтому стартовая позиция не передаётся ресиверу, а вшивается в поток: `make_session(start_seconds=...)` → ffmpeg сразу стартует с `-ss`. Ресивер отсчитывает время потока с нуля, поэтому позиции из его статусов компенсируются на `session.start_seconds` (`_movie_position` в main.py — позиции в UI и positions-файле остаются временем фильма). `estimated_size` при этом — размер хвоста от `start_seconds`, это же total в Content-Range.
+
 **Один ffmpeg на устройство.** При новом касте на то же устройство предыдущий процесс убивается. State хранится in-memory в `dict[device_uuid, ActiveStream]`.
 
 ## Конфигурация (`config.yaml`)
@@ -61,7 +63,7 @@ hevc_encoder: h264_nvenc           # libx264 если NVENC недоступен
 | GET   | `/api/devices`        | список Chromecast'ов + текущее состояние                  |
 | GET   | `/api/browse?path=`   | содержимое одной директории (ленивая подгрузка дерева)    |
 | GET   | `/api/tracks?path=`   | аудиодорожки файла через ffprobe                          |
-| POST  | `/api/cast`           | `{device_uuid, path, audio_index}` — старт каста          |
+| POST  | `/api/cast`           | `{device_uuid, path, audio_index, start_seconds}` — старт каста (с позиции) |
 | POST  | `/api/stop`           | `{device_uuid}` — стоп + kill ffmpeg                      |
 | GET   | `/api/status/stream`  | SSE с push-обновлениями статуса всех устройств            |
 | GET   | `/stream/{token}`     | выдача ремукcированного потока (token = id сессии)        |

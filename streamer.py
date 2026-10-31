@@ -5,6 +5,8 @@
 2. make_session() решает direct / audio-only / transcode, оценивает суммарный битрейт
    и длительность — этого хватает, чтобы Chromecast мог делать seek.
 3. open_stream() стартует ffmpeg-процесс, выдающий fragmented MP4 в stdout.
+   Стартовая позиция каста вшивается в поток (ffmpeg -ss): Chromecast игнорирует
+   currentTime в LOAD, т.к. у fMP4 без длительности он не знает, куда сикаться.
    При seek (Range-запрос с не-нулевого байта) ffmpeg рестартуется с -ss <время>.
    Маппинг байт↔время — через средний битрейт, это приближение, но достаточное.
 
@@ -74,11 +76,17 @@ class StreamSession:
     mode: str                 # 'direct' | 'audio-transcode' | 'video-transcode'
     estimated_bitrate: int    # бит/с — для seek-маппинга
     title: str
+    # Позиция фильма, с которой начинается поток (байт 0 = это время).
+    # Chromecast игнорирует currentTime в LOAD для потока без длительности
+    # (fMP4 empty_moov), поэтому стартовую позицию вшиваем в сам поток через -ss.
+    start_seconds: float = 0.0
     process: Optional[subprocess.Popen] = field(default=None, repr=False)
 
     @property
     def estimated_size(self) -> int:
-        return int(self.estimated_bitrate * self.duration / 8)
+        # Размер «хвоста» фильма от start_seconds — это то, что реально
+        # выдаёт ffmpeg, и это же total для Content-Range.
+        return int(self.estimated_bitrate * max(0.0, self.duration - self.start_seconds) / 8)
 
 
 class Streamer:
@@ -148,6 +156,7 @@ class Streamer:
         audio_index: int,
         rel_path: str,
         probe: Optional[ProbeResult] = None,
+        start_seconds: float = 0.0,
     ) -> StreamSession:
         probe = probe or self.probe(path)
         if not probe.audio_tracks:
@@ -174,6 +183,9 @@ class Streamer:
         else:
             estimated = probe.container_bitrate or 6_000_000
 
+        # Стартовую позицию вшиваем в поток (см. комментарий в StreamSession).
+        start_seconds = max(0.0, min(float(start_seconds), max(0.0, probe.duration - 1.0)))
+
         return StreamSession(
             token=token,
             path=path,
@@ -184,6 +196,7 @@ class Streamer:
             mode=mode,
             estimated_bitrate=estimated,
             title=path.stem,
+            start_seconds=start_seconds,
         )
 
     # --- ffmpeg --------------------------------------------------------------
@@ -223,7 +236,12 @@ class Streamer:
         # Fragmented MP4 для стриминга через pipe.
         # delay_moov нужен для аудиокодеков (AC3/EAC3), параметры которых
         # известны только после первого пакета.
+        # avoid_negative_ts: при старте с -ss звук снапится к позиции раньше
+        # видео (ключевой кадр), и mp4 получает отрицательные таймстампи —
+        # demuxer Chromecast на этом падает (сессия ERROR). Сдвигаем так,
+        # чтобы самый ранний пакет был в нуле.
         cmd += [
+            "-avoid_negative_ts", "make_zero",
             "-movflags", "frag_keyframe+empty_moov+default_base_moof+delay_moov",
             "-f", "mp4",
             "pipe:1",
@@ -231,10 +249,12 @@ class Streamer:
         return cmd
 
     def byte_to_seconds(self, session: StreamSession, byte_offset: int) -> float:
+        """Байт потока → время фильма. Байт 0 потока = session.start_seconds,
+        дальше — через средний битрейт (приближение)."""
         if session.estimated_bitrate <= 0:
-            return 0.0
-        seconds = byte_offset * 8 / session.estimated_bitrate
-        return max(0.0, min(seconds, max(0.0, session.duration - 1.0)))
+            return session.start_seconds
+        seconds = session.start_seconds + byte_offset * 8 / session.estimated_bitrate
+        return max(session.start_seconds, min(seconds, max(0.0, session.duration - 1.0)))
 
     def open_stream(
         self,

@@ -58,6 +58,15 @@ autostart.refresh_path_if_enabled()
 
 # --- состояние процесса ------------------------------------------------------
 
+def _movie_position(sess: StreamSession, receiver_pos: Optional[float]) -> Optional[float]:
+    """Позиция ресивера → позиция фильма. Поток сессии начинается с
+    sess.start_seconds (ffmpeg -ss), а ресивер отсчитывает время потока с нуля —
+    прибавляем якорь, чтобы позиции в UI и в positions-файле были временем фильма."""
+    if receiver_pos is None:
+        return None
+    return float(receiver_pos) + sess.start_seconds
+
+
 class AppState:
     config = None
     streamer: Optional[Streamer] = None
@@ -95,7 +104,7 @@ def _on_device_status(uuid: str) -> None:
 
     # 1. Сохраняем позицию, пока идёт воспроизведение
     if ms.current_time is not None:
-        pos = float(ms.current_time)
+        pos = _movie_position(sess, ms.current_time)
         if pos > 0:
             # Просмотрено до конца (за 30 сек до финала) — очищаем позицию.
             if sess.duration and pos > sess.duration - 30:
@@ -236,6 +245,7 @@ async def api_devices() -> list[dict]:
             d["our_audio_index"] = sess.audio_track.audio_index
             d["our_audio_lang"] = sess.audio_track.lang
             d["our_audio_codec"] = sess.audio_track.codec
+            d["position"] = _movie_position(sess, d.get("position"))
     return devices
 
 
@@ -712,7 +722,9 @@ async def api_cast(req: CastRequest) -> dict:
     token = uuid.uuid4().hex
     try:
         session = await asyncio.to_thread(
-            state.streamer.make_session, token, file_path, req.audio_index, req.path
+            state.streamer.make_session,
+            token, file_path, req.audio_index, req.path,
+            start_seconds=req.start_seconds,
         )
     except Exception as e:
         logger.exception("make_session упал")
@@ -723,9 +735,11 @@ async def api_cast(req: CastRequest) -> dict:
 
     url = f"http://{state.config.host_ip}:{state.config.port}/stream/{token}"
     try:
+        # start_seconds НЕ передаём: позиция уже вшита в поток (-ss на сервере).
+        # Chromecast всё равно игнорирует currentTime для потока без длительности.
         await asyncio.to_thread(
             state.cast_manager.cast_url,
-            req.device_uuid, url, OUTPUT_MIME, session.title, req.start_seconds,
+            req.device_uuid, url, OUTPUT_MIME, session.title,
         )
     except Exception as e:
         logger.exception("Каст не удался")
@@ -805,6 +819,7 @@ def _enrich_with_session(snap: dict) -> dict:
         snap["our_audio_index"] = sess.audio_track.audio_index
         snap["our_audio_lang"] = sess.audio_track.lang
         snap["our_audio_codec"] = sess.audio_track.codec
+        snap["position"] = _movie_position(sess, snap.get("position"))
         # Chromecast сам не знает реальной длительности fragmented MP4 — ставим
         # из ffprobe, иначе прогресс-бар показывает огрызок.
         if sess.duration:
