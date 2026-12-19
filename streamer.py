@@ -149,6 +149,42 @@ class Streamer:
 
     # --- session -------------------------------------------------------------
 
+    def keyframe_before(self, path: Path, target: float, window: float = 15.0) -> Optional[float]:
+        """Время ключевого кадра видеодорожки, ближайшего к target снизу.
+        Нужен, чтобы стартовать ffmpeg ровно с ключевого кадра: иначе при
+        -c:v copy ffmpeg сам снапится назад (до ~GOP), аудио стартует с target,
+        и между дорожками образуется дырка в несколько секунд — mp4-муксер
+        выражает её пустым edit'ом в elst, на котором у Chromecast ломается
+        таймлайн (currentTime застревает в 0). None — не удалось узнать."""
+        interval = f"{max(0.0, target - window):.3f}%{target:.3f}"
+        cmd = [
+            str(self.config.ffprobe_path),
+            "-v", "error",
+            "-select_streams", "v:0",
+            "-show_entries", "packet=pts_time,flags",
+            "-of", "json",
+            "-read_intervals", interval,
+            str(path),
+        ]
+        try:
+            result = subprocess.run(
+                cmd, capture_output=True, check=True,
+                creationflags=_NO_WINDOW, timeout=15,
+            )
+            data = json.loads(result.stdout.decode("utf-8", errors="replace"))
+        except Exception:
+            logger.exception("keyframe_before: ffprobe не смог прочитать %s", path)
+            return None
+        last_kf: Optional[float] = None
+        for pkt in data.get("packets", []):
+            pts_raw = pkt.get("pts_time")
+            if pts_raw is None or "K" not in (pkt.get("flags") or ""):
+                continue
+            pts = float(pts_raw)
+            if pts <= target:
+                last_kf = pts
+        return last_kf
+
     def make_session(
         self,
         token: str,
@@ -185,6 +221,14 @@ class Streamer:
 
         # Стартовую позицию вшиваем в поток (см. комментарий в StreamSession).
         start_seconds = max(0.0, min(float(start_seconds), max(0.0, probe.duration - 1.0)))
+        if start_seconds > 0:
+            # Снап к ключевому кадру: и видео, и аудио начнутся с одного места
+            # (иначе пустой edit в elst ломает таймлайн Chromecast, а позиция
+            # в UI уезжает на размер GOP). keyframe_before вернёт None при
+            # сбое — тогда оставляем позицию как есть.
+            kf = self.keyframe_before(path, start_seconds)
+            if kf is not None and kf > 0:
+                start_seconds = kf
 
         return StreamSession(
             token=token,
@@ -201,11 +245,16 @@ class Streamer:
 
     # --- ffmpeg --------------------------------------------------------------
 
+    # Ключевой кадр — не ровно цель: при -ss точно по ключевому кадру ffmpeg
+    # отбрасывает аудио до следующего GOP (дырка ~GOP в начале потока).
+    # Небольшой сдвиг вперёд оставляет аудио у цели (дырка ~0.3с).
+    SEEK_EPSILON = 0.25
+
     def _build_cmd(self, session: StreamSession, start_seconds: float) -> list[str]:
         cmd: list[str] = [str(self.config.ffmpeg_path), "-loglevel", "error", "-nostdin"]
         if start_seconds > 0:
             # -ss перед -i — быстрый seek по ключевым кадрам.
-            cmd += ["-ss", f"{start_seconds:.3f}"]
+            cmd += ["-ss", f"{start_seconds + self.SEEK_EPSILON:.3f}"]
         cmd += ["-i", str(session.path)]
 
         cmd += ["-map", "0:v:0", "-map", f"0:{session.audio_track.index}", "-sn"]
@@ -234,15 +283,20 @@ class Streamer:
                 ]
 
         # Fragmented MP4 для стриминга через pipe.
-        # delay_moov нужен для аудиокодеков (AC3/EAC3), параметры которых
-        # известны только после первого пакета.
-        # avoid_negative_ts: при старте с -ss звук снапится к позиции раньше
-        # видео (ключевой кадр), и mp4 получает отрицательные таймстампи —
-        # demuxer Chromecast на этом падает (сессия ERROR). Сдвигаем так,
-        # чтобы самый ранний пакет был в нуле.
+        # avoid_negative_ts: при старте с -ss таймстампы могут стать
+        # отрицательными — demuxer Chromecast на этом падает (сессия ERROR).
+        # use_editlist 0: времена несут tfdt фрагментов; edit list'ы (в т.ч.
+        # пустые edit'ы на стыке дорожек) Chromecast разбирает криво —
+        # currentTime застревает в нуле.
+        # frag_duration 1s вместо frag_keyframe: фрагментация по ключевым
+        # кадрам держит первый аудиофрагмент открытым до конца GOP — при
+        # высоком битрейте это десятки МБ, дальше буфера Chromecast, и
+        # воспроизведение с -ss навсегда виснет в BUFFERING.
         cmd += [
             "-avoid_negative_ts", "make_zero",
-            "-movflags", "frag_keyframe+empty_moov+default_base_moof+delay_moov",
+            "-use_editlist", "0",
+            "-movflags", "empty_moov+default_base_moof+delay_moov",
+            "-frag_duration", "1000000",
             "-f", "mp4",
             "pipe:1",
         ]
